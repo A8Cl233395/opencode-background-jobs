@@ -85,6 +85,9 @@ variable:
   session and must be stopped with `job_kill`.
 - Restarting OpenCode drops the registry; jobs of a previous instance are not
   re-adopted.
+- Permission checks match OpenCode's built-in `shell` tool (`external_directory`
+  and `shell` via `ctx.permission.assert`, using the portable shell scanner),
+  requiring OpenCode v2.0.29+.
 
 ## License
 

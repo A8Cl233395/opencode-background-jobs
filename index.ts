@@ -1,12 +1,19 @@
 import { BackgroundJobsRpc, OUTPUT_WINDOW_BYTES, plainOutput, singleLinePreview, type JobView } from "./lib/rpc"
 import type { JobRecord } from "./lib/jobs"
+import type { AssertPermission } from "./lib/permission"
 import { createBundle, type ToolInfoLike } from "./lib/tools"
 
 type SessionTool = { description: string; input: unknown }
 
 type PluginContext = {
   options?: Record<string, unknown>
-  location: { directory: string }
+  location: {
+    directory: string
+    project?: { directory: string }
+  }
+  permission: {
+    assert: AssertPermission
+  }
   rpc?: {
     register: (
       definition: unknown,
@@ -33,9 +40,14 @@ type PluginContext = {
 export default {
   id: "opencode-background-jobs",
   setup: async (ctx: PluginContext) => {
+    if (!ctx.permission?.assert) {
+      throw new Error("opencode-background-jobs requires ctx.permission.assert (OpenCode v2.0.29+)")
+    }
     const bundle = createBundle({
       directory: ctx.location.directory,
+      projectDirectory: ctx.location.project?.directory,
       options: ctx.options,
+      assertPermission: ctx.permission.assert,
     })
     const controller = new AbortController()
 

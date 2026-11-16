@@ -141,18 +141,19 @@ export function unquote(text: string): string {
   return text
 }
 
-export async function resolveWorkdir(text: string, root: string, shell: string): Promise<string> {
+export async function resolveWorkdirPath(text: string, root: string, shell: string): Promise<string> {
   const expanded = unquote(text)
-  let resolved: string
   if (process.platform === "win32") {
     let converted: string | undefined
     if (isPosix(shell) && expanded.startsWith("/") && windowsPath(expanded) === expanded) {
       converted = await cygpath(shell, expanded)
     }
-    resolved = converted ?? path.resolve(root, windowsPath(home(expanded)))
-  } else {
-    resolved = path.resolve(root, home(expanded))
+    return converted ?? path.resolve(root, windowsPath(home(expanded)))
   }
+  return path.resolve(root, home(expanded))
+}
+
+export function validateWorkdir(resolved: string): void {
   let stat: ReturnType<typeof fs.statSync> | undefined
   try {
     stat = fs.statSync(resolved)
@@ -161,6 +162,11 @@ export async function resolveWorkdir(text: string, root: string, shell: string):
   }
   if (!stat) throw new Error(`Working directory does not exist: ${resolved}`)
   if (!stat.isDirectory()) throw new Error(`Working directory is not a directory: ${resolved}`)
+}
+
+export async function resolveWorkdir(text: string, root: string, shell: string): Promise<string> {
+  const resolved = await resolveWorkdirPath(text, root, shell)
+  validateWorkdir(resolved)
   return resolved
 }
 

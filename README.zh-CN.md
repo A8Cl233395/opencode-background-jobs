@@ -76,6 +76,9 @@ RPC 桥（`lib/rpc.ts`）与服务端部分通信；宿主没有该桥时服务�
 - 中止 `shell` 调用会停止它启动的命令，不会留下无人管理的进程。回执返回后，
   任务归会话所有，需要用 `job_kill` 停止。
 - 重启 OpenCode 会丢失任务注册表，之前实例的任务不会被重新接管。
+- 权限校验通过 `ctx.permission.assert` 与内置 `shell` 工具对齐（检查
+  `external_directory` 和 `shell` 规则，并使用便携式 shell 扫描器），需要
+  OpenCode v2.0.29 及以上版本。
 
 ## License
 

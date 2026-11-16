@@ -8,10 +8,14 @@ import {
 } from "./config"
 import { JobLimitError, JobRegistry, type StartOutcome } from "./jobs"
 import * as describe from "./describe"
-import { resolveWorkdir, selectShell } from "./shell"
+import { authorizeShellCommand, type AssertPermission } from "./permission"
+import { resolveWorkdirPath, selectShell, validateWorkdir } from "./shell"
 
 export type ToolContextLike = {
   sessionID: string
+  agent?: string
+  messageID?: string
+  id?: string
   signal?: AbortSignal
   progress?: (update: Record<string, unknown>) => Promise<void> | void
 }
@@ -87,7 +91,13 @@ const idSchema = {
   ],
 }
 
-export function createBundle(input: { directory: string; options?: PluginOptions }): Bundle {
+export function createBundle(input: {
+  directory: string
+  projectDirectory?: string
+  options?: PluginOptions
+  assertPermission: AssertPermission
+}): Bundle {
+  const projectDirectory = input.projectDirectory ?? input.directory
   const resolved = resolveOptions(input.options)
   const shellOption = input.options?.shell
   const config: RuntimeConfig = {
@@ -230,7 +240,25 @@ export function createBundle(input: { directory: string; options?: PluginOptions
       const requested = timeout === undefined ? config.inline_wait_ms : timeout
       // timeout: 0 starts in the background, then performs one automatic read.
       const waitMs = requested === 0 ? 0 : Math.min(requested, MAX_TIMEOUT_MS)
-      const cwd = workdir ? await resolveWorkdir(workdir, config.directory, config.shell) : config.directory
+      const requestedCwd = workdir
+        ? await resolveWorkdirPath(workdir, config.directory, config.shell)
+        : config.directory
+      const cwd = await authorizeShellCommand({
+        command,
+        cwd: requestedCwd,
+        shell: config.shell,
+        locationDirectory: config.directory,
+        projectDirectory,
+        invocation: {
+          sessionID: ctx.sessionID,
+          ...(ctx.agent !== undefined ? { agent: ctx.agent } : {}),
+          ...(ctx.messageID !== undefined && ctx.id !== undefined
+            ? { source: { type: "tool", messageID: ctx.messageID, id: ctx.id } }
+            : {}),
+        },
+        assertPermission: input.assertPermission,
+      })
+      validateWorkdir(cwd)
 
       const outcome = await registry.start({
         command,
