@@ -522,57 +522,51 @@ export class JobRegistry {
     offset: number | undefined,
     waitMs: number,
     limits: { maxLines: number; maxBytes: number },
+    options?: { waitForExit?: boolean; abort?: AbortSignal },
   ): Promise<ReadOutcome | undefined> {
     const record = this.records.get(id)
     if (!record) return undefined
+    const waitForExit = options?.waitForExit === true
+    const abort = options?.abort
     const cursor = this.cursorKey(sessionID, id)
     const start = Math.max(0, offset ?? this.cursors.get(cursor) ?? 0)
     const deadline = Date.now() + Math.max(0, waitMs)
     const chunkMaxBytes = Math.max(1024, limits.maxBytes - 4096)
     const chunkMaxLines = Math.max(4, limits.maxLines - 16)
 
+    const readChunk = () =>
+      record.spilled && record.filePath
+        ? readChunkFrom(record.filePath, start, chunkMaxBytes, chunkMaxLines)
+        : readChunkFromBuffer(record.buffer, record.bytes, start, chunkMaxBytes, chunkMaxLines)
+
     for (;;) {
-      const from = start
-      const chunk =
-        record.spilled && record.filePath
-          ? readChunkFrom(record.filePath, from, chunkMaxBytes, chunkMaxLines)
-          : readChunkFromBuffer(record.buffer, record.bytes, from, chunkMaxBytes, chunkMaxLines)
-      const silentForMs = Math.max(0, Date.now() - record.lastOutputAt)
+      if (abort?.aborted) {
+        const error = new Error("Command aborted")
+        error.name = "AbortError"
+        throw error
+      }
       const alive = this.isAlive(record)
-      if (chunk.text.length > 0) {
-        this.advanceCursor(sessionID, id, chunk.nextOffset)
-        const running = alive ? await this.settleRunning(record) : false
-        return {
-          record,
-          text: chunk.text,
-          nextOffset: chunk.nextOffset,
-          running,
-          silentForMs,
-          stalled: running && silentForMs >= this.opts.stallAfterMs,
-          stalledAfterMs: this.opts.stallAfterMs,
+      if (!waitForExit || !alive || Date.now() >= deadline) {
+        if (waitForExit && !alive && this.live.has(id) && this.opts.exitSettleMs > 0) {
+          await sleep(this.opts.exitSettleMs)
         }
-      }
-      if (!alive) {
-        return {
-          record,
-          text: "",
-          nextOffset: from,
-          running: false,
-          silentForMs,
-          stalled: false,
-          stalledAfterMs: this.opts.stallAfterMs,
+        const chunk = readChunk()
+        const silentForMs = Math.max(0, Date.now() - record.lastOutputAt)
+        const hasOutput = chunk.text.length > 0
+        if (hasOutput) {
+          this.advanceCursor(sessionID, id, chunk.nextOffset)
         }
-      }
-      if (Date.now() >= deadline) {
-        const running = await this.settleRunning(record)
-        return {
-          record,
-          text: "",
-          nextOffset: from,
-          running,
-          silentForMs,
-          stalled: running && silentForMs >= this.opts.stallAfterMs,
-          stalledAfterMs: this.opts.stallAfterMs,
+        if (hasOutput || !alive || Date.now() >= deadline) {
+          const running = alive ? await this.settleRunning(record) : false
+          return {
+            record,
+            text: chunk.text,
+            nextOffset: hasOutput ? chunk.nextOffset : start,
+            running,
+            silentForMs,
+            stalled: running && silentForMs >= this.opts.stallAfterMs,
+            stalledAfterMs: this.opts.stallAfterMs,
+          }
         }
       }
       await sleep(Math.min(100, Math.max(10, deadline - Date.now())))

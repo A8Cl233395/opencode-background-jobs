@@ -164,8 +164,9 @@ export function createBundle(input: {
     id: string,
     offset: number | undefined,
     waitMs: number,
+    options?: { waitForExit?: boolean; abort?: AbortSignal },
   ): Promise<ToolResultLike | undefined> {
-    const outcome = await registry.read(sessionID, id, offset, waitMs, config.limits)
+    const outcome = await registry.read(sessionID, id, offset, waitMs, config.limits, options)
     if (!outcome) return undefined
     const record = outcome.record
     const elapsed = Date.now() - record.startedAt
@@ -333,6 +334,10 @@ export function createBundle(input: {
           maximum: MAX_TIMEOUT_MS,
           description: describe.jobReadTimeoutParameter(config),
         },
+        wait_for_exit: {
+          type: "boolean",
+          description: describe.jobReadWaitForExitParameter(),
+        },
       },
       required: ["id"],
     },
@@ -344,12 +349,17 @@ export function createBundle(input: {
       }
       const offset =
         typeof args?.offset === "number" && args.offset >= 0 ? Math.floor(args.offset) : undefined
+      const waitForExit = args?.wait_for_exit === true
       const requested =
         typeof args?.timeout === "number" && args.timeout >= 0
           ? Math.floor(args.timeout)
           : config.job_read_default_wait_ms
-      const waitMs = Math.min(requested, config.job_read_max_wait_ms, MAX_TIMEOUT_MS)
-      const result = await readJob(ctx.sessionID, id, offset, waitMs)
+      const maxWaitMs = waitForExit ? MAX_TIMEOUT_MS : Math.min(config.job_read_max_wait_ms, MAX_TIMEOUT_MS)
+      const waitMs = Math.min(requested, maxWaitMs)
+      const result = await readJob(ctx.sessionID, id, offset, waitMs, {
+        waitForExit,
+        abort: ctx.signal,
+      })
       if (!result) {
         throw new Error(`Unknown job id ${id}. Run job_list to see tracked jobs.`)
       }

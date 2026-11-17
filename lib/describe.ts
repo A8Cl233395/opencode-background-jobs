@@ -22,7 +22,6 @@ export function buildShellDescription(cfg: RuntimeConfig): string {
     "When output is large, the full result is saved to a file and a truncated preview is returned.",
     "Rely on automatic truncation unless filtering the output is more useful.",
     `Commands accept an optional timeout; a command that does not finish within ${inlineWaitSeconds(cfg)} seconds is moved to a background job.`,
-    `Set timeout to 0 to start in the background and wait once for its first output (up to ${EXPLICIT_BACKGROUND_READ_MS} ms).`,
     "Background jobs have no timeout. Read them with job_read and stop them with job_kill; do not poll with sleep or detach with &, nohup, tmux, or screen.",
   ].join(" ")
 }
@@ -32,7 +31,12 @@ export function timeoutParameter(cfg: RuntimeConfig): string {
 }
 
 export function jobReadTimeoutParameter(cfg: RuntimeConfig): string {
-  return `Timeout in milliseconds. Blocks only while there is no new output. Defaults to ${cfg.job_read_default_wait_ms} ms; values are clamped to ${Math.min(cfg.job_read_max_wait_ms, MAX_TIMEOUT_MS)} ms.`
+  const maxWaitMs = Math.min(cfg.job_read_max_wait_ms, MAX_TIMEOUT_MS)
+  return `Timeout in milliseconds. Defaults to ${cfg.job_read_default_wait_ms} ms; clamped to ${maxWaitMs} ms (${MAX_TIMEOUT_MS} ms when wait_for_exit is true).`
+}
+
+export function jobReadWaitForExitParameter(): string {
+  return "Wait until the job exits or timeout elapses, instead of returning on new output. Defaults to false."
 }
 
 export function jobListDescription(): string {
@@ -41,11 +45,11 @@ export function jobListDescription(): string {
 
 export function jobReadDescription(cfg: RuntimeConfig): string {
   const example = Math.min(cfg.example_wait_ms, cfg.job_read_max_wait_ms)
-  return `Read output from a background job. Reads are incremental: omitting offset returns only output produced since the previous read, while offset: 0 re-reads from the beginning; the result includes next_offset. When the job has exited, the result reports its status and any unread output; call job_read again if unread output remains. The call returns as soon as unread output exists; otherwise it blocks up to ${example} ms. If the result says the job is stalled, kill it or re-run it non-interactively instead of waiting.`
+  return `Read output from a background job. Reads are incremental and include next_offset. When the job has exited, the result reports its status and any unread output; call job_read again if unread output remains. By default, returns as soon as unread output exists; otherwise blocks up to ${example} ms.`
 }
 
 export function jobKillDescription(): string {
-  return `Stop a background job and its child processes, then return its final status and any unread output. Already-read output is not replayed. Killing an exited job is a no-op. Use this before re-running a backgrounded command and when done with a dev server or watcher.`
+  return `Stop a background job and its child processes, then return its final status and any unread output. Killing an exited job is a no-op.`
 }
 
 function displayCommand(command: string, max = 60): string {
