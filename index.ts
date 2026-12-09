@@ -1,7 +1,7 @@
 import { BackgroundJobsRpc, OUTPUT_WINDOW_BYTES, plainOutput, singleLinePreview, type JobView } from "./lib/rpc"
 import type { JobRecord } from "./lib/jobs"
 import type { AssertPermission } from "./lib/permission"
-import { createBundle, type ToolInfoLike } from "./lib/tools"
+import { createBundle, type SyntheticNotifier, type ToolInfoLike } from "./lib/tools"
 
 type SessionTool = { description: string; input: unknown }
 
@@ -28,6 +28,7 @@ type PluginContext = {
       name: "context" | "compaction" | "generate",
       callback: (event: { tools: Record<string, SessionTool> }) => void,
     ) => Promise<unknown>
+    synthetic?: SyntheticNotifier
   }
   event: {
     subscribe: (options?: { signal?: AbortSignal }) => AsyncIterable<{
@@ -43,11 +44,16 @@ export default {
     if (!ctx.permission?.assert) {
       throw new Error("opencode-background-jobs requires ctx.permission.assert (OpenCode v2.0.29+)")
     }
+    const notify: SyntheticNotifier | undefined = ctx.session?.synthetic
+      ? (payload) => ctx.session.synthetic!(payload)
+      : undefined
+
     const bundle = createBundle({
       directory: ctx.location.directory,
       projectDirectory: ctx.location.project?.directory,
       options: ctx.options,
       assertPermission: ctx.permission.assert,
+      notify,
     })
     const controller = new AbortController()
 

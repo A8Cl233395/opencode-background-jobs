@@ -3,7 +3,17 @@ import type { ChildProcess } from "node:child_process"
 import { StringDecoder } from "node:string_decoder"
 import { ensureDir, newTruncationFilePath, truncationDir } from "./paths"
 import { isGroupAlive, isPidAlive, killProcessTree, sleep, spawnCommand } from "./spawn"
-import { preview, readChunkFrom, readChunkFromBuffer, readTailBytes, tail } from "./truncate"
+import {
+  preview,
+  readChunkFrom,
+  readChunkFromBuffer,
+  readTailBytes,
+  readTailRange,
+  tail,
+  truncateMiddle,
+  type ByteSource,
+  type Limits,
+} from "./truncate"
 
 export type JobOrigin = "auto" | "explicit"
 export type JobStatus = "running" | "exited" | "killed"
@@ -28,10 +38,9 @@ export type JobRecord = {
   newlines: number
   spilled: boolean
   filePath: string | null
-  logTruncated: boolean
-  logLimitHit: boolean
-  killReason: "user" | "log_limit" | "ttl" | null
+  killReason: "user" | null
   spawnError: string | null
+  notified: boolean
   buffer: Buffer[]
 }
 
@@ -43,9 +52,10 @@ type Live = {
   signal: string | null
   settle: Promise<void>
   resolveSettle: () => void
+  closed: Promise<void>
+  resolveClosed: () => void
   promoted: boolean
   previewActive: boolean
-  ttlTimer?: NodeJS.Timeout
   fd: number | null
   outDecoder: StringDecoder
   errDecoder: StringDecoder
@@ -55,13 +65,12 @@ type Live = {
 
 export type RegistryOptions = {
   maxJobs: number
-  logMaxBytes: number
   logRetain: number
-  jobTtlMs: number
   stallAfterMs: number
   exitSettleMs: number
   spillBytes: number
   spillLines: number
+  onComplete?: (record: JobRecord) => void | Promise<void>
 }
 
 export type StartInput = {
@@ -71,6 +80,7 @@ export type StartInput = {
   shell: string
   sessionID: string
   waitMs: number
+  origin: JobOrigin
   abort?: AbortSignal
   onPreview?: (last: string) => void
 }
@@ -79,7 +89,6 @@ export type StartOutcome =
   | {
       kind: "completed"
       record: JobRecord
-      raw: string
       last: string
       groupSurvivors: boolean | null
     }
@@ -101,7 +110,12 @@ export type ReadOutcome = {
   running: boolean
   silentForMs: number
   stalled: boolean
-  stalledAfterMs: number
+  skippedStart: number
+  skippedEnd: number
+  skippedBytes: number
+  pendingBytes: number
+  truncated: boolean
+  filePath?: string
 }
 
 export type ListOutcome = {
@@ -113,7 +127,7 @@ export type ListOutcome = {
 export class JobLimitError extends Error {
   constructor(running: number, max: number) {
     super(
-      `Background job limit reached (${running}/${max}). Run job_list and job_kill one of the running jobs first.`,
+      `Background job limit reached (${running}/${max}). Use manage_job with action "list" and "kill" to stop a running job first.`,
     )
     this.name = "JobLimitError"
   }
@@ -125,14 +139,28 @@ function countNewlines(buf: Buffer): number {
   return count
 }
 
+function abortError(): Error {
+  const error = new Error("Command aborted")
+  error.name = "AbortError"
+  return error
+}
+
 export class JobRegistry {
   private records = new Map<string, JobRecord>()
   private live = new Map<string, Live>()
   private pending = new Set<Live>()
   private cursors = new Map<string, number>()
+  private activeWaiters = new Map<string, number>()
   private nextId = 1
+  private onComplete?: (record: JobRecord) => void | Promise<void>
 
-  constructor(private opts: RegistryOptions) {}
+  constructor(private opts: RegistryOptions) {
+    this.onComplete = opts.onComplete
+  }
+
+  setOnComplete(handler: (record: JobRecord) => void | Promise<void>): void {
+    this.onComplete = handler
+  }
 
   runningCount(sessionID?: string): number {
     let count = 0
@@ -167,13 +195,9 @@ export class JobRegistry {
     record.updatedAt = Date.now()
   }
 
-  private async settleRunning(record: JobRecord): Promise<boolean> {
-    if (!this.isAlive(record)) return false
-    if (this.opts.exitSettleMs <= 0) return true
-    const live = this.live.get(record.id)
-    if (!live) return false
-    await Promise.race([live.settle, sleep(this.opts.exitSettleMs)])
-    return this.isAlive(record)
+  private async waitPipeDrain(live: Live): Promise<void> {
+    if (this.opts.exitSettleMs <= 0) return
+    await Promise.race([live.closed, sleep(this.opts.exitSettleMs)])
   }
 
   async start(input: StartInput): Promise<StartOutcome> {
@@ -197,15 +221,14 @@ export class JobRegistry {
       exitCode: null,
       signal: null,
       completedAt: null,
-      origin: "auto",
+      origin: input.origin,
       bytes: 0,
       newlines: 0,
       spilled: false,
       filePath: null,
-      logTruncated: false,
-      logLimitHit: false,
       killReason: null,
       spawnError: null,
+      notified: false,
       buffer: [],
     }
 
@@ -215,6 +238,9 @@ export class JobRegistry {
       cwd: input.cwd,
       env: input.env,
     })
+    // Prevent unhandled EPIPE if the child closes stdin or exits early.
+    child.stdin?.on("error", () => {})
+
     record.pid = child.pid ?? 0
     record.pgid = process.platform === "win32" ? null : record.pid
 
@@ -222,6 +248,11 @@ export class JobRegistry {
     const settle = new Promise<void>((resolve) => {
       resolveSettle = resolve
     })
+    let resolveClosed: () => void = () => {}
+    const closed = new Promise<void>((resolve) => {
+      resolveClosed = resolve
+    })
+
     const live: Live = {
       child,
       record,
@@ -230,6 +261,8 @@ export class JobRegistry {
       signal: null,
       settle,
       resolveSettle,
+      closed,
+      resolveClosed,
       promoted: false,
       previewActive: true,
       fd: null,
@@ -249,6 +282,9 @@ export class JobRegistry {
       this.markExited(live)
       resolveSettle()
     })
+    child.once("close", () => {
+      resolveClosed()
+    })
     child.once("error", (error) => {
       live.exited = true
       live.exitCode = null
@@ -256,17 +292,18 @@ export class JobRegistry {
       record.spawnError = error instanceof Error ? error.message : String(error)
       this.markExited(live)
       resolveSettle()
+      resolveClosed()
     })
 
     this.pending.add(live)
 
-    if (input.waitMs === 0) {
-      const promoted = this.promote(live, "explicit")
+    if (input.waitMs <= 0) {
+      const promoted = this.promote(live, input.origin)
       return {
         kind: "job",
         record: promoted,
         elapsedMs: Date.now() - promoted.startedAt,
-        origin: "explicit",
+        origin: input.origin,
         groupSurvivors: null,
       }
     }
@@ -290,18 +327,18 @@ export class JobRegistry {
     else if (input.abort?.aborted) outcome = "abort"
 
     if (outcome === "exit") {
-      await sleep(this.opts.exitSettleMs)
+      await this.waitPipeDrain(live)
       this.cleanupLive(live)
       this.pending.delete(live)
       record.status = "exited"
       record.exitCode = live.exitCode
       record.signal = live.signal
-      record.completedAt = Date.now()
+      record.completedAt = record.completedAt ?? Date.now()
       record.updatedAt = Date.now()
+      record.notified = true
       return {
         kind: "completed",
         record,
-        raw: this.readAll(record),
         last: live.last,
         groupSurvivors: this.completedGroupState(record),
       }
@@ -313,6 +350,7 @@ export class JobRegistry {
       live.previewActive = false
       record.status = "killed"
       record.killReason = "user"
+      record.notified = true
       record.updatedAt = Date.now()
       await killProcessTree(record.pid, () => isPidAlive(record.pid))
       await Promise.race([live.settle, sleep(3000)])
@@ -325,12 +363,12 @@ export class JobRegistry {
       return { kind: "aborted" }
     }
 
-    const promoted = this.promote(live, "auto")
+    const promoted = this.promote(live, input.origin)
     return {
       kind: "job",
       record: promoted,
       elapsedMs: Date.now() - record.startedAt,
-      origin: "auto",
+      origin: input.origin,
       groupSurvivors: null,
     }
   }
@@ -343,9 +381,9 @@ export class JobRegistry {
     if (text) live.last = preview(live.last + text)
     if (live.previewActive) onPreview?.(live.last)
 
+    record.newlines += countNewlines(chunk)
     if (!record.spilled) {
       record.buffer.push(chunk)
-      record.newlines += countNewlines(chunk)
       if (
         record.bytes > this.opts.spillBytes ||
         (this.opts.spillLines > 0 && record.newlines > this.opts.spillLines)
@@ -356,12 +394,6 @@ export class JobRegistry {
       try {
         fs.writeSync(live.fd, chunk)
       } catch {}
-    }
-
-    if (live.promoted && !record.logLimitHit && this.opts.logMaxBytes > 0 && record.bytes > this.opts.logMaxBytes) {
-      record.logLimitHit = true
-      record.logTruncated = true
-      void this.kill(record.id, "log_limit")
     }
   }
 
@@ -387,6 +419,79 @@ export class JobRegistry {
     }
   }
 
+  ensureSpilled(record: JobRecord): string | null {
+    if (record.spilled && record.filePath) return record.filePath
+    const live = this.live.get(record.id)
+    if (live) {
+      this.spill(live)
+      return record.filePath
+    }
+    let fd: number | null = null
+    try {
+      ensureDir(truncationDir())
+      const file = newTruncationFilePath()
+      fd = fs.openSync(file, "w")
+      for (const chunk of record.buffer) fs.writeSync(fd, chunk)
+      record.buffer = []
+      record.spilled = true
+      record.filePath = file
+      return file
+    } catch {
+      return null
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd)
+        } catch {}
+      }
+    }
+  }
+
+  private sourceFor(record: JobRecord): ByteSource {
+    if (record.spilled && record.filePath) {
+      let size = record.bytes
+      try {
+        size = fs.statSync(record.filePath).size
+      } catch {}
+      return { kind: "file", filePath: record.filePath, size }
+    }
+    return { kind: "buffer", chunks: record.buffer, size: record.bytes }
+  }
+
+  formatCompleted(
+    record: JobRecord,
+    limits: Limits,
+    startOffset = 0,
+  ): { text: string; truncated: boolean; filePath?: string } {
+    const source = this.sourceFor(record)
+    return truncateMiddle({
+      source,
+      start: startOffset,
+      end: source.size,
+      maxBytes: limits.maxBytes,
+      maxLines: limits.maxLines,
+      filePath: record.filePath ?? undefined,
+      knownNewlines: startOffset === 0 ? record.newlines : undefined,
+      ensureFile: () => this.ensureSpilled(record),
+    })
+  }
+
+  consumeForNotification(
+    record: JobRecord,
+    limits: Limits,
+  ): { text: string; truncated: boolean; filePath?: string; hadUnread: boolean } {
+    const cursor = this.cursors.get(this.cursorKey(record.sessionID, record.id)) ?? 0
+    const source = this.sourceFor(record)
+    const start = Math.min(cursor, source.size)
+    const hadUnread = source.size > start
+    if (!hadUnread) {
+      return { text: "", truncated: false, filePath: record.filePath ?? undefined, hadUnread: false }
+    }
+    const formatted = this.formatCompleted(record, limits, start)
+    this.advanceCursor(record.sessionID, record.id, source.size)
+    return { ...formatted, hadUnread: true }
+  }
+
   private cleanupLive(live: Live): void {
     const child = live.child
     try {
@@ -396,6 +501,7 @@ export class JobRegistry {
       const errTail = live.errDecoder.end()
       if (outTail) live.last = preview(live.last + outTail)
       if (errTail) live.last = preview(live.last + errTail)
+      child.stdin?.destroy()
       child.stdout?.destroy()
       child.stderr?.destroy()
     } catch {}
@@ -416,10 +522,6 @@ export class JobRegistry {
     this.pending.delete(live)
     this.live.set(record.id, live)
     this.records.set(record.id, record)
-    if (this.opts.jobTtlMs > 0) {
-      live.ttlTimer = setTimeout(() => void this.kill(record.id, "ttl"), this.opts.jobTtlMs)
-      live.ttlTimer.unref?.()
-    }
     live.settle.then(() => {
       void this.finalize(live)
     })
@@ -427,9 +529,8 @@ export class JobRegistry {
   }
 
   private async finalize(live: Live): Promise<void> {
-    await sleep(this.opts.exitSettleMs)
+    await this.waitPipeDrain(live)
     this.cleanupLive(live)
-    if (live.ttlTimer) clearTimeout(live.ttlTimer)
     const record = live.record
     if (record.status === "running") record.status = "exited"
     record.exitCode = live.exitCode
@@ -437,6 +538,14 @@ export class JobRegistry {
     record.completedAt = record.completedAt ?? Date.now()
     record.updatedAt = Date.now()
     this.live.delete(record.id)
+
+    if (!record.notified && (this.activeWaiters.get(record.id) ?? 0) === 0 && this.onComplete) {
+      record.notified = true
+      try {
+        await this.onComplete(record)
+      } catch {}
+    }
+
     this.prune()
   }
 
@@ -460,17 +569,6 @@ export class JobRegistry {
     }
   }
 
-  private readAll(record: JobRecord): string {
-    if (record.spilled && record.filePath) {
-      try {
-        return fs.readFileSync(record.filePath, "utf-8")
-      } catch {
-        return ""
-      }
-    }
-    return record.buffer.length > 0 ? Buffer.concat(record.buffer).toString("utf-8") : ""
-  }
-
   jobTail(record: JobRecord, maxLines = 40, maxBytes = 8192): string {
     if (record.spilled && record.filePath) {
       const data = readTailBytes(record.filePath, Math.max(maxBytes, 8192))
@@ -481,7 +579,7 @@ export class JobRegistry {
   }
 
   // Full-output view for the /jobs dialog. Reads an explicit byte window
-  // without touching the per-session read cursors that job_read owns, so
+  // without touching the per-session read cursors that manage_job owns, so
   // opening the viewer never consumes output the model has not read yet.
   jobOutput(record: JobRecord, maxBytes: number): { text: string; bytes: number; truncated: boolean } {
     const start = Math.max(0, record.bytes - maxBytes)
@@ -516,66 +614,144 @@ export class JobRegistry {
     this.cursors.set(this.cursorKey(sessionID, id), Math.max(0, offset))
   }
 
+  async sendInput(sessionID: string, id: string, input: string): Promise<{ bytesWritten: number }> {
+    const record = this.records.get(id)
+    if (!record || record.sessionID !== sessionID) {
+      throw new Error(`Unknown job ID: ${id}. Use manage_job with action "list" to see tracked jobs.`)
+    }
+    const live = this.live.get(id)
+    if (!live || live.exited || record.status !== "running") {
+      throw new Error(`Job ${id} is not running (status: ${record.status}).`)
+    }
+    const stdin = live.child.stdin
+    if (!stdin || stdin.destroyed || !stdin.writable) {
+      throw new Error(`Job ${id} stdin is closed and cannot accept input.`)
+    }
+    await new Promise<void>((resolve, reject) => {
+      stdin.write(input, "utf8", (error) => {
+        if (error) reject(new Error(`Failed to write to job ${id} stdin: ${error.message}`))
+        else resolve()
+      })
+    })
+    return { bytesWritten: Buffer.byteLength(input, "utf8") }
+  }
+
   async read(
     sessionID: string,
     id: string,
     offset: number | undefined,
     waitMs: number,
-    limits: { maxLines: number; maxBytes: number },
-    options?: { waitForExit?: boolean; abort?: AbortSignal },
+    limits: Limits,
+    options?: { abort?: AbortSignal },
   ): Promise<ReadOutcome | undefined> {
     const record = this.records.get(id)
     if (!record) return undefined
-    const waitForExit = options?.waitForExit === true
     const abort = options?.abort
+    if (abort?.aborted) throw abortError()
+
+    const live = this.live.get(id)
+    if (live && !live.exited && waitMs > 0) {
+      this.activeWaiters.set(id, (this.activeWaiters.get(id) ?? 0) + 1)
+      try {
+        const waited: "exit" | "timeout" | "abort" = await new Promise((resolve) => {
+          let settled = false
+          const done = (value: "exit" | "timeout" | "abort") => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            abort?.removeEventListener("abort", onAbort)
+            resolve(value)
+          }
+          const timer = setTimeout(() => done("timeout"), waitMs)
+          const onAbort = () => done("abort")
+          live.settle.then(() => done("exit"))
+          if (abort?.aborted) onAbort()
+          else abort?.addEventListener("abort", onAbort, { once: true })
+        })
+        if (waited === "abort" || abort?.aborted) throw abortError()
+        if (!this.isAlive(record)) record.notified = true
+      } finally {
+        const remaining = (this.activeWaiters.get(id) ?? 1) - 1
+        if (remaining <= 0) this.activeWaiters.delete(id)
+        else this.activeWaiters.set(id, remaining)
+      }
+    }
+
+    const alive = this.isAlive(record)
+    if (!alive) {
+      // Suppress duplicate completion notification because this read is
+      // delivering the exit status directly.
+      record.notified = true
+      const draining = this.live.get(id)
+      if (draining) await this.waitPipeDrain(draining)
+    }
+
     const cursor = this.cursorKey(sessionID, id)
     const start = Math.max(0, offset ?? this.cursors.get(cursor) ?? 0)
-    const deadline = Date.now() + Math.max(0, waitMs)
     const chunkMaxBytes = Math.max(1024, limits.maxBytes - 4096)
     const chunkMaxLines = Math.max(4, limits.maxLines - 16)
+    const silentForMs = Math.max(0, Date.now() - record.lastOutputAt)
 
-    const readChunk = () =>
-      record.spilled && record.filePath
-        ? readChunkFrom(record.filePath, start, chunkMaxBytes, chunkMaxLines)
-        : readChunkFromBuffer(record.buffer, record.bytes, start, chunkMaxBytes, chunkMaxLines)
+    if (offset !== undefined) {
+      const chunk =
+        record.spilled && record.filePath
+          ? readChunkFrom(record.filePath, start, chunkMaxBytes, chunkMaxLines)
+          : readChunkFromBuffer(record.buffer, record.bytes, start, chunkMaxBytes, chunkMaxLines)
+      if (chunk.text.length > 0) this.advanceCursor(sessionID, id, chunk.nextOffset)
+      const sourceSize = this.sourceFor(record).size
+      const pendingBytes = Math.max(0, sourceSize - chunk.nextOffset)
+      const truncated = !chunk.eof
+      const filePath = truncated ? (this.ensureSpilled(record) ?? undefined) : (record.filePath ?? undefined)
+      const running = this.isAlive(record)
+      if (!running) record.notified = true
+      return {
+        record,
+        text: chunk.text,
+        nextOffset: chunk.text.length > 0 ? chunk.nextOffset : start,
+        running,
+        silentForMs,
+        stalled: running && silentForMs >= this.opts.stallAfterMs,
+        skippedStart: start,
+        skippedEnd: start,
+        skippedBytes: 0,
+        pendingBytes,
+        truncated,
+        filePath,
+      }
+    }
 
-    for (;;) {
-      if (abort?.aborted) {
-        const error = new Error("Command aborted")
-        error.name = "AbortError"
-        throw error
-      }
-      const alive = this.isAlive(record)
-      if (!waitForExit || !alive || Date.now() >= deadline) {
-        if (waitForExit && !alive && this.live.has(id) && this.opts.exitSettleMs > 0) {
-          await sleep(this.opts.exitSettleMs)
-        }
-        const chunk = readChunk()
-        const silentForMs = Math.max(0, Date.now() - record.lastOutputAt)
-        const hasOutput = chunk.text.length > 0
-        if (hasOutput) {
-          this.advanceCursor(sessionID, id, chunk.nextOffset)
-        }
-        if (hasOutput || !alive || Date.now() >= deadline) {
-          const running = alive ? await this.settleRunning(record) : false
-          return {
-            record,
-            text: chunk.text,
-            nextOffset: hasOutput ? chunk.nextOffset : start,
-            running,
-            silentForMs,
-            stalled: running && silentForMs >= this.opts.stallAfterMs,
-            stalledAfterMs: this.opts.stallAfterMs,
-          }
-        }
-      }
-      await sleep(Math.min(100, Math.max(10, deadline - Date.now())))
+    const source = this.sourceFor(record)
+    const range = readTailRange({
+      source,
+      start,
+      end: source.size,
+      maxBytes: chunkMaxBytes,
+      maxLines: chunkMaxLines,
+    })
+    if (source.size > start) this.advanceCursor(sessionID, id, range.nextOffset)
+    const filePath = range.truncated ? (this.ensureSpilled(record) ?? undefined) : (record.filePath ?? undefined)
+    const running = this.isAlive(record)
+    if (!running) record.notified = true
+    return {
+      record,
+      text: range.text,
+      nextOffset: range.nextOffset,
+      running,
+      silentForMs,
+      stalled: running && silentForMs >= this.opts.stallAfterMs,
+      skippedStart: range.skippedStart,
+      skippedEnd: range.skippedEnd,
+      skippedBytes: range.skippedBytes,
+      pendingBytes: 0,
+      truncated: range.truncated,
+      filePath,
     }
   }
 
-  async kill(id: string, reason: "user" | "log_limit" | "ttl" = "user"): Promise<JobRecord | undefined> {
+  async kill(id: string): Promise<JobRecord | undefined> {
     const record = this.records.get(id)
     if (!record) return undefined
+    record.notified = true
     const live = this.live.get(id)
     if (record.status !== "running") return record
     if (live?.exited) {
@@ -589,14 +765,13 @@ export class JobRegistry {
       return record
     }
     record.status = "killed"
-    record.killReason = reason
+    record.killReason = "user"
     record.updatedAt = Date.now()
-    if (reason === "log_limit") record.logLimitHit = true
     await killProcessTree(record.pid, () => isPidAlive(record.pid))
     if (live) {
       await Promise.race([live.settle, sleep(3000)])
+      await this.waitPipeDrain(live)
       this.cleanupLive(live)
-      if (live.ttlTimer) clearTimeout(live.ttlTimer)
       record.exitCode = live.exitCode
       record.signal = live.signal
       this.live.delete(id)
@@ -621,16 +796,18 @@ export class JobRegistry {
   async killSessionJobs(sessionID: string): Promise<void> {
     for (const record of Array.from(this.records.values())) {
       if (record.sessionID !== sessionID) continue
+      record.notified = true
       if (record.status === "running") await this.kill(record.id)
     }
   }
 
   async dispose(): Promise<void> {
+    for (const record of this.records.values()) record.notified = true
     const running = Array.from(this.records.values()).filter((record) => record.status === "running")
     await Promise.all(running.map((record) => this.kill(record.id)))
     for (const live of Array.from(this.pending)) {
+      live.record.notified = true
       this.cleanupLive(live)
-      if (live.ttlTimer) clearTimeout(live.ttlTimer)
       await killProcessTree(live.record.pid, () => isPidAlive(live.record.pid))
     }
     this.pending.clear()

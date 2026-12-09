@@ -1,12 +1,11 @@
 import {
   DEFAULT_LIMITS,
-  EXPLICIT_BACKGROUND_READ_MS,
   MAX_TIMEOUT_MS,
   resolveOptions,
   type PluginOptions,
   type RuntimeConfig,
 } from "./config"
-import { JobLimitError, JobRegistry, type StartOutcome } from "./jobs"
+import { JobLimitError, JobRegistry, type JobRecord, type StartOutcome } from "./jobs"
 import * as describe from "./describe"
 import { authorizeShellCommand, type AssertPermission } from "./permission"
 import { resolveWorkdirPath, selectShell, validateWorkdir } from "./shell"
@@ -33,6 +32,13 @@ export type ToolInfoLike = {
   options?: { codemode?: boolean }
 }
 
+export type SyntheticNotifier = (input: {
+  sessionID: string
+  text: string
+  description?: string
+  metadata?: Record<string, unknown>
+}) => Promise<unknown>
+
 export type Bundle = {
   tools: ToolInfoLike[]
   description: string
@@ -40,15 +46,17 @@ export type Bundle = {
   killOnSessionEnd: boolean
 }
 
+const ACTIONS = new Set(["list", "read", "send_input", "kill"])
+
 function isRecord(value: unknown): value is Record<string, any> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 function normalizeId(input: unknown): string {
   if (typeof input === "number" && Number.isInteger(input)) return String(input)
-  if (typeof input !== "string") throw new Error(`Invalid job id: expected a string`)
+  if (typeof input !== "string") throw new Error("Invalid job ID: expected a non-empty string.")
   const trimmed = input.trim().replace(/^#/, "")
-  if (trimmed === "") throw new Error("Invalid job id: empty string")
+  if (trimmed === "") throw new Error("Invalid job ID: empty string.")
   return trimmed
 }
 
@@ -67,15 +75,42 @@ function optionalWorkdir(args: Record<string, unknown>): string | undefined {
   return args.workdir
 }
 
-function optionalTimeout(args: Record<string, unknown>): number | undefined {
+function optionalTimeout(args: Record<string, unknown>, toolName: string): number | undefined {
   if (args?.timeout === undefined || args?.timeout === null) return undefined
   const value = Number(args.timeout)
   if (!Number.isFinite(value) || value < 0) {
     throw new Error(
-      "The shell tool was called with invalid arguments: `timeout` must be a non-negative number.",
+      `The ${toolName} tool was called with invalid arguments: \`timeout\` must be a non-negative number.`,
     )
   }
   return Math.floor(value)
+}
+
+function optionalBoolean(args: Record<string, unknown>, key: string, toolName: string): boolean {
+  const value = args?.[key]
+  if (value === undefined || value === null) return false
+  if (typeof value !== "boolean") {
+    throw new Error(`The ${toolName} tool was called with invalid arguments: \`${key}\` must be a boolean.`)
+  }
+  return value
+}
+
+function optionalOffset(args: Record<string, unknown>): number | undefined {
+  if (args?.offset === undefined || args?.offset === null) return undefined
+  const value = Number(args.offset)
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error('The manage_job tool was called with invalid arguments: `offset` must be a non-negative integer.')
+  }
+  return Math.floor(value)
+}
+
+function requireAction(args: unknown): "list" | "read" | "send_input" | "kill" {
+  if (!isRecord(args) || typeof args.action !== "string" || !ACTIONS.has(args.action)) {
+    throw new Error(
+      'The manage_job tool was called with invalid arguments: `action` must be one of "list", "read", "send_input", or "kill".',
+    )
+  }
+  return args.action as "list" | "read" | "send_input" | "kill"
 }
 
 function abortError(): Error {
@@ -84,18 +119,12 @@ function abortError(): Error {
   return error
 }
 
-const idSchema = {
-  anyOf: [
-    { type: "string", description: "Job id returned by the shell tool or job_list." },
-    { type: "integer", description: "Numeric job id." },
-  ],
-}
-
 export function createBundle(input: {
   directory: string
   projectDirectory?: string
   options?: PluginOptions
   assertPermission: AssertPermission
+  notify?: SyntheticNotifier
 }): Bundle {
   const projectDirectory = input.projectDirectory ?? input.directory
   const resolved = resolveOptions(input.options)
@@ -106,115 +135,181 @@ export function createBundle(input: {
     shell: selectShell(typeof shellOption === "string" ? shellOption : undefined),
     directory: input.directory,
   }
+  const notifyEnabled = typeof input.notify === "function"
 
   const registry = new JobRegistry({
     maxJobs: config.max_jobs,
-    logMaxBytes: config.log_max_bytes,
     logRetain: config.log_retain,
-    jobTtlMs: config.job_ttl_ms,
     stallAfterMs: config.stall_after_ms,
     exitSettleMs: config.exit_settle_ms,
     spillBytes: config.limits.maxBytes,
     spillLines: config.limits.maxLines,
   })
 
-  function foregroundResult(outcome: Extract<StartOutcome, { kind: "completed" }>): ToolResultLike {
-    const parts: string[] = []
-    if (outcome.groupSurvivors === true) {
-      parts.push(
-        "<shell_metadata>\nThe tracked process exited but its process group still has running members. They are not tracked as a job; kill them manually if they are not needed.\n</shell_metadata>",
-      )
-    }
-    parts.push(outcome.raw || outcome.record.spawnError || "(no output)")
+  if (input.notify) {
+    const sendSynthetic = input.notify
+    registry.setOnComplete(async (record: JobRecord) => {
+      const consumed = registry.consumeForNotification(record, config.limits)
+      const payload = describe.backgroundNotification({
+        record,
+        body: consumed.text,
+        hadUnread: consumed.hadUnread,
+        truncated: consumed.truncated,
+        filePath: consumed.filePath,
+      })
+      await sendSynthetic({
+        sessionID: record.sessionID,
+        text: payload.text,
+        description: payload.description,
+        metadata: payload.metadata,
+      })
+    })
+  }
+
+  function foregroundResult(record: JobRecord, groupSurvivors: boolean | null): ToolResultLike {
+    const formatted = registry.formatCompleted(record, config.limits, 0)
     return {
-      content: parts.join("\n\n"),
-      metadata: { exit: outcome.record.exitCode, status: "completed" },
+      content: describe.foregroundReceipt({
+        record,
+        body: formatted.text,
+        groupSurvivors,
+      }),
+      metadata: {
+        status: "completed",
+        truncated: formatted.truncated,
+        ...(formatted.filePath ? { fullOutputPath: formatted.filePath } : {}),
+        ...(record.exitCode !== null ? { exit: record.exitCode } : {}),
+        ...(record.signal !== null ? { signal: record.signal } : {}),
+      },
     }
   }
 
-  async function jobResult(
+  async function backgroundResult(
     outcome: Extract<StartOutcome, { kind: "job" }>,
     sessionID: string,
+    waitMs: number,
   ): Promise<ToolResultLike> {
-    // Show the output produced so far with the same incremental read logic as
-    // job_read, so the receipt returns the first chunk from the read position
-    // instead of only the last few lines. The read advances the cursor, so a
-    // later job_read without an offset continues from here.
     const read = await registry.read(sessionID, outcome.record.id, undefined, 0, config.limits)
-    const body = read?.text ?? ""
+    if (read && !read.running) {
+      // Command exited right at promotion time: return a clean completed result
+      // rather than claiming it is still running in the background.
+      return foregroundResult(read.record, registry.groupSurvivors(read.record.id))
+    }
+    const body = read?.text || outcome.record.spawnError || ""
     const nextOffset = read?.nextOffset ?? 0
+    const filePath = read?.filePath ?? outcome.record.filePath ?? undefined
     return {
       content: describe.backgroundReceipt({
         record: outcome.record,
-        body: body || outcome.record.spawnError || "",
+        body,
+        skippedStart: read?.skippedStart ?? 0,
+        skippedEnd: read?.skippedEnd ?? 0,
+        skippedBytes: read?.skippedBytes ?? 0,
+        filePath,
+        timeoutMs: outcome.origin === "auto" ? waitMs : undefined,
+        notifyEnabled,
       }),
       metadata: {
         jobId: outcome.record.id,
         background: true,
         status: outcome.record.status,
-        next_offset: nextOffset,
+        truncated: read?.truncated ?? false,
+        nextOffset,
+        ...(outcome.record.pid > 0 ? { pid: outcome.record.pid } : {}),
+        ...(filePath ? { fullOutputPath: filePath } : {}),
       },
     }
   }
 
-  // Shared by job_read and the timeout: 0 path of the shell tool, so an
-  // explicit background start returns exactly what one job_read would have.
   async function readJob(
     sessionID: string,
     id: string,
     offset: number | undefined,
     waitMs: number,
-    options?: { waitForExit?: boolean; abort?: AbortSignal },
+    options?: { abort?: AbortSignal; sentBytes?: number },
   ): Promise<ToolResultLike | undefined> {
-    const outcome = await registry.read(sessionID, id, offset, waitMs, config.limits, options)
+    const outcome = await registry.read(sessionID, id, offset, waitMs, config.limits, { abort: options?.abort })
     if (!outcome) return undefined
     const record = outcome.record
     const elapsed = Date.now() - record.startedAt
-    const elapsedEnd = (record.completedAt ?? Date.now()) - record.startedAt
 
     if (!outcome.running) {
       const unread = outcome.text.length > 0
-      const pendingBytes = unread ? Math.max(0, record.bytes - outcome.nextOffset) : 0
+      const fallbackTail = unread ? "" : registry.jobTail(record, 40, 8192)
+      const body = unread ? outcome.text : fallbackTail || record.spawnError || ""
       return {
         content: describe.exitReceipt({
           record,
-          body: unread ? outcome.text : registry.jobTail(record, 40, 8192) || record.spawnError || "",
-          pendingBytes,
+          body,
+          skippedStart: outcome.skippedStart,
+          skippedEnd: outcome.skippedEnd,
+          skippedBytes: outcome.skippedBytes,
+          pendingBytes: outcome.pendingBytes,
+          filePath: outcome.filePath,
           killed: record.status === "killed",
           groupSurvivors: record.status === "killed" ? null : registry.groupSurvivors(id),
+          sentBytes: options?.sentBytes,
         }),
-        metadata: { jobId: id, status: record.status, exit: record.exitCode, next_offset: outcome.nextOffset },
+        metadata: {
+          jobId: id,
+          status: record.status,
+          truncated: outcome.truncated,
+          nextOffset: outcome.nextOffset,
+          ...(record.exitCode !== null ? { exit: record.exitCode } : {}),
+          ...(record.signal !== null ? { signal: record.signal } : {}),
+          ...(outcome.filePath ? { fullOutputPath: outcome.filePath } : {}),
+        },
       }
     }
 
     if (outcome.text.length === 0 && outcome.stalled) {
       return {
-        content: describe.stalledReceipt({ record, silentForMs: outcome.silentForMs }),
-        metadata: { jobId: id, status: "stalled", silentForMs: outcome.silentForMs },
+        content: describe.stalledReceipt({
+          record,
+          elapsedMs: elapsed,
+          silentForMs: outcome.silentForMs,
+          nextOffset: outcome.nextOffset,
+          sentBytes: options?.sentBytes,
+        }),
+        metadata: {
+          jobId: id,
+          status: "stalled",
+          truncated: false,
+          nextOffset: outcome.nextOffset,
+          silentForMs: outcome.silentForMs,
+          ...(record.pid > 0 ? { pid: record.pid } : {}),
+        },
       }
     }
 
     return {
       content: describe.runningReceipt({
-        cfg: config,
         record,
         nextOffset: outcome.nextOffset,
         chunk: outcome.text,
-        elapsedMs: outcome.running ? elapsed : elapsedEnd,
-        silentForMs: outcome.silentForMs,
+        elapsedMs: elapsed,
+        skippedStart: outcome.skippedStart,
+        skippedEnd: outcome.skippedEnd,
+        skippedBytes: outcome.skippedBytes,
+        pendingBytes: outcome.pendingBytes,
+        filePath: outcome.filePath,
+        sentBytes: options?.sentBytes,
       }),
       metadata: {
         jobId: id,
         status: record.status,
-        next_offset: outcome.nextOffset,
+        truncated: outcome.truncated,
+        nextOffset: outcome.nextOffset,
         silentForMs: outcome.silentForMs,
+        ...(record.pid > 0 ? { pid: record.pid } : {}),
+        ...(outcome.filePath ? { fullOutputPath: outcome.filePath } : {}),
       },
     }
   }
 
   const shellTool: ToolInfoLike = {
     name: "shell",
-    description: describe.buildShellDescription(config),
+    description: describe.buildShellDescription(config, notifyEnabled),
     options: { codemode: false },
     input: {
       type: "object",
@@ -229,7 +324,11 @@ export function createBundle(input: {
           type: "integer",
           minimum: 0,
           maximum: MAX_TIMEOUT_MS,
-          description: describe.timeoutParameter(config),
+          description: describe.shellTimeoutParameter(config),
+        },
+        background: {
+          type: "boolean",
+          description: describe.shellBackgroundParameter(config, notifyEnabled),
         },
       },
       required: ["command"],
@@ -237,10 +336,12 @@ export function createBundle(input: {
     execute: async (args, ctx): Promise<ToolResultLike> => {
       const command = requireCommand(args)
       const workdir = optionalWorkdir(args)
-      const timeout = optionalTimeout(args)
-      const requested = timeout === undefined ? config.inline_wait_ms : timeout
-      // timeout: 0 starts in the background, then performs one automatic read.
-      const waitMs = requested === 0 ? 0 : Math.min(requested, MAX_TIMEOUT_MS)
+      const background = optionalBoolean(args, "background", "shell")
+      const timeout = optionalTimeout(args, "shell")
+      const defaultWaitMs = background ? config.background_wait_ms : config.inline_wait_ms
+      const requested = timeout === undefined ? defaultWaitMs : timeout
+      const waitMs = Math.min(requested, MAX_TIMEOUT_MS)
+
       const requestedCwd = workdir
         ? await resolveWorkdirPath(workdir, config.directory, config.shell)
         : config.directory
@@ -261,13 +362,22 @@ export function createBundle(input: {
       })
       validateWorkdir(cwd)
 
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        AGENT: "1",
+        OPENCODE: "1",
+        AI_AGENT: process.env.AI_AGENT || "opencode",
+        OPENCODE_SESSION_ID: ctx.sessionID,
+      }
+
       const outcome = await registry.start({
         command,
         cwd,
-        env: { ...process.env },
+        env,
         shell: config.shell,
         sessionID: ctx.sessionID,
         waitMs,
+        origin: background ? "explicit" : "auto",
         abort: ctx.signal,
         onPreview: (last) => {
           void Promise.resolve(ctx.progress?.({ output: last })).catch(() => {})
@@ -275,128 +385,125 @@ export function createBundle(input: {
       })
 
       if (outcome.kind === "aborted") throw abortError()
-      if (outcome.kind === "completed") return foregroundResult(outcome)
+      if (outcome.kind === "completed") return foregroundResult(outcome.record, outcome.groupSurvivors)
+      if (ctx.signal?.aborted) {
+        await registry.kill(outcome.record.id)
+        throw abortError()
+      }
 
-      // Aborting the call must also stop a job it just started. Once the
-      // receipt is returned the job belongs to the session and is left alone.
-      const signal = ctx.signal
-      const jobID = outcome.record.id
-      const killOnAbort = () => {
-        void registry.kill(jobID)
-      }
-      signal?.addEventListener("abort", killOnAbort, { once: true })
-      if (signal?.aborted) killOnAbort()
-      try {
-        if (outcome.origin === "explicit") {
-          const read = await readJob(ctx.sessionID, jobID, undefined, EXPLICIT_BACKGROUND_READ_MS)
-          if (signal?.aborted) throw abortError()
-          if (read) return read
-        }
-        if (signal?.aborted) throw abortError()
-        return await jobResult(outcome, ctx.sessionID)
-      } finally {
-        signal?.removeEventListener("abort", killOnAbort)
-      }
+      return await backgroundResult(outcome, ctx.sessionID, waitMs)
     },
   }
 
-  const jobListTool: ToolInfoLike = {
-    name: "job_list",
-    description: describe.jobListDescription(),
-    options: { codemode: false },
-    input: { type: "object", properties: {} },
-    execute: async (_args, ctx): Promise<ToolResultLike> => {
-      const result = registry.list(ctx.sessionID)
-      return {
-        content: describe.listReceipt(result),
-        metadata: { count: result.entries.length, running: result.running, max: result.max },
-      }
-    },
-  }
-
-  const jobReadTool: ToolInfoLike = {
-    name: "job_read",
-    description: describe.jobReadDescription(config),
+  const manageJobTool: ToolInfoLike = {
+    name: "manage_job",
+    description: describe.manageJobDescription(notifyEnabled),
     options: { codemode: false },
     input: {
       type: "object",
       properties: {
-        id: idSchema,
+        action: {
+          type: "string",
+          enum: ["list", "read", "send_input", "kill"],
+          description: describe.manageJobActionParameter(),
+        },
+        id: {
+          type: "string",
+          description: describe.manageJobIdParameter(),
+        },
         offset: {
           type: "integer",
           minimum: 0,
-          description:
-            "Byte offset to read from. Omit to continue from the previous read; pass 0 to re-read from the beginning.",
+          description: describe.manageJobOffsetParameter(),
         },
         timeout: {
           type: "integer",
           minimum: 0,
           maximum: MAX_TIMEOUT_MS,
-          description: describe.jobReadTimeoutParameter(config),
+          description: describe.manageJobTimeoutParameter(config),
         },
-        wait_for_exit: {
-          type: "boolean",
-          description: describe.jobReadWaitForExitParameter(),
+        input: {
+          type: "string",
+          description: describe.manageJobInputParameter(),
         },
       },
-      required: ["id"],
+      required: ["action"],
     },
     execute: async (args, ctx): Promise<ToolResultLike> => {
-      const id = normalizeId(args?.id)
+      const action = requireAction(args)
+
+      if (action === "list") {
+        const result = registry.list(ctx.sessionID)
+        return {
+          content: describe.listReceipt(result),
+          metadata: { count: result.entries.length, running: result.running, max: result.max, truncated: false },
+        }
+      }
+
+      if (args?.id === undefined || args?.id === null) {
+        throw new Error(`Missing required argument \`id\` for manage_job action "${action}".`)
+      }
+      const id = normalizeId(args.id)
       const existing = registry.get(id)
       if (!existing || existing.sessionID !== ctx.sessionID) {
-        throw new Error(`Unknown job id ${id}. Run job_list to see tracked jobs.`)
+        throw new Error(`Unknown job ID: ${id}. Use manage_job with action "list" to see tracked jobs.`)
       }
-      const offset =
-        typeof args?.offset === "number" && args.offset >= 0 ? Math.floor(args.offset) : undefined
-      const waitForExit = args?.wait_for_exit === true
-      const requested =
-        typeof args?.timeout === "number" && args.timeout >= 0
-          ? Math.floor(args.timeout)
-          : config.job_read_default_wait_ms
-      const maxWaitMs = waitForExit ? MAX_TIMEOUT_MS : Math.min(config.job_read_max_wait_ms, MAX_TIMEOUT_MS)
-      const waitMs = Math.min(requested, maxWaitMs)
-      const result = await readJob(ctx.sessionID, id, offset, waitMs, {
-        waitForExit,
-        abort: ctx.signal,
-      })
-      if (!result) {
-        throw new Error(`Unknown job id ${id}. Run job_list to see tracked jobs.`)
-      }
-      return result
-    },
-  }
 
-  const jobKillTool: ToolInfoLike = {
-    name: "job_kill",
-    description: describe.jobKillDescription(),
-    options: { codemode: false },
-    input: {
-      type: "object",
-      properties: { id: idSchema },
-      required: ["id"],
-    },
-    execute: async (args, ctx): Promise<ToolResultLike> => {
-      const id = normalizeId(args?.id)
-      const before = registry.get(id)
-      if (!before || before.sessionID !== ctx.sessionID) {
-        throw new Error(`Unknown job id ${id}. Run job_list to see tracked jobs.`)
+      const maxWaitMs = Math.min(config.job_read_max_wait_ms, MAX_TIMEOUT_MS)
+
+      if (action === "read") {
+        const offset = optionalOffset(args)
+        const requested = optionalTimeout(args, "manage_job") ?? config.job_read_default_wait_ms
+        const waitMs = Math.min(requested, maxWaitMs)
+        const result = await readJob(ctx.sessionID, id, offset, waitMs, { abort: ctx.signal })
+        if (!result) {
+          throw new Error(`Unknown job ID: ${id}. Use manage_job with action "list" to see tracked jobs.`)
+        }
+        return result
       }
-      const priorStatus = before.status
-      const record = (await registry.kill(id)) ?? before
+
+      if (action === "send_input") {
+        if (typeof args?.input !== "string") {
+          throw new Error('Missing required argument `input` (string) for manage_job action "send_input".')
+        }
+        const sent = await registry.sendInput(ctx.sessionID, id, args.input)
+        const requested = optionalTimeout(args, "manage_job") ?? config.job_read_default_wait_ms
+        const waitMs = Math.min(requested, maxWaitMs)
+        const result = await readJob(ctx.sessionID, id, undefined, waitMs, {
+          abort: ctx.signal,
+          sentBytes: sent.bytesWritten,
+        })
+        if (!result) {
+          throw new Error(`Unknown job ID: ${id}. Use manage_job with action "list" to see tracked jobs.`)
+        }
+        return result
+      }
+
+      // action === "kill"
+      const priorStatus = existing.status
+      const record = (await registry.kill(id)) ?? existing
       const outcome = await registry.read(ctx.sessionID, id, undefined, 0, config.limits)
       const unread = outcome?.text ?? ""
-      const pendingBytes = unread.length > 0 ? Math.max(0, record.bytes - (outcome?.nextOffset ?? 0)) : 0
-      // No unread output means there is nothing new to report: unlike job_read,
-      // kill never replays the tail of a log the model has already seen.
+      // Unlike read, kill never replays the tail of a log the model has already seen.
       const body = unread.length > 0 ? unread : record.spawnError || ""
-      const metadata = { jobId: id, status: record.status, exit: record.exitCode }
+      const metadata = {
+        jobId: id,
+        status: record.status,
+        truncated: outcome?.truncated ?? false,
+        ...(record.exitCode !== null ? { exit: record.exitCode } : {}),
+        ...(record.signal !== null ? { signal: record.signal } : {}),
+        ...(outcome?.filePath ? { fullOutputPath: outcome.filePath } : {}),
+      }
       if (priorStatus === "running" && record.status === "killed") {
         return {
           content: describe.killReceipt({
             record,
             body,
-            pendingBytes,
+            skippedStart: outcome?.skippedStart,
+            skippedEnd: outcome?.skippedEnd,
+            skippedBytes: outcome?.skippedBytes,
+            pendingBytes: outcome?.pendingBytes,
+            filePath: outcome?.filePath,
             groupSurvivors: registry.groupSurvivors(id),
           }),
           metadata,
@@ -406,8 +513,13 @@ export function createBundle(input: {
         content: describe.exitReceipt({
           record,
           body,
-          pendingBytes,
+          skippedStart: outcome?.skippedStart,
+          skippedEnd: outcome?.skippedEnd,
+          skippedBytes: outcome?.skippedBytes,
+          pendingBytes: outcome?.pendingBytes,
+          filePath: outcome?.filePath,
           killed: record.status === "killed",
+          alreadyFinished: true,
           groupSurvivors: record.status === "killed" ? null : registry.groupSurvivors(id),
         }),
         metadata,
@@ -416,7 +528,7 @@ export function createBundle(input: {
   }
 
   return {
-    tools: [shellTool, jobListTool, jobReadTool, jobKillTool],
+    tools: [shellTool, manageJobTool],
     description: shellTool.description,
     registry,
     killOnSessionEnd: config.kill_on_session_end,

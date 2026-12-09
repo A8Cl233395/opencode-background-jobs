@@ -15,7 +15,7 @@ export type JobView = {
   lastOutputAt: number
   bytes: number
   origin: "auto" | "explicit"
-  killReason: "user" | "log_limit" | "ttl" | null
+  killReason: "user" | null
   preview: string
 }
 

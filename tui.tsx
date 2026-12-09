@@ -101,9 +101,7 @@ function humanBytes(bytes: number): string {
 
 function statusLabel(job: JobView): string {
   if (job.status === "running") return "● running"
-  if (job.status === "killed") {
-    return job.killReason && job.killReason !== "user" ? `✕ killed (${job.killReason})` : "✕ killed"
-  }
+  if (job.status === "killed") return "✕ killed"
   if (job.exitCode === null) return "✕ failed"
   if (job.exitCode === 0) return "✓ exited"
   return `✕ exit ${job.exitCode}`

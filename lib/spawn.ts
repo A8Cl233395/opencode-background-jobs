@@ -32,7 +32,7 @@ export function spawnCommand(input: {
   cwd: string
   env: NodeJS.ProcessEnv
 }): ChildProcess {
-  const stdio: Array<"ignore" | "pipe"> = ["ignore", "pipe", "pipe"]
+  const stdio: Array<"pipe"> = ["pipe", "pipe", "pipe"]
   const base: Record<string, unknown> = {
     cwd: input.cwd,
     env: input.env,

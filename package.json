@@ -1,8 +1,8 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "opencode-background-jobs",
-  "version": "1.3.0",
-  "description": "Background shell jobs for OpenCode: long-running commands survive the tool call and are managed with job_list / job_read / job_kill.",
+  "version": "1.4.0",
+  "description": "Background shell jobs for OpenCode: long-running commands survive their timeout, notify on completion, and are managed with manage_job.",
   "type": "module",
   "exports": {
     ".": "./index.ts"
