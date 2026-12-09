@@ -1,5 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process"
-import { isPowerShell, shellName } from "./shell"
+import { spawn } from "node:child_process"
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
@@ -13,46 +12,6 @@ export function isPidAlive(pid: number | undefined): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException)?.code === "EPERM"
   }
-}
-
-export function isGroupAlive(pgid: number | undefined): boolean {
-  if (process.platform === "win32") return false
-  if (!pgid || !Number.isInteger(pgid) || pgid <= 0) return false
-  try {
-    process.kill(-pgid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === "EPERM"
-  }
-}
-
-export function spawnCommand(input: {
-  shell: string
-  command: string
-  cwd: string
-  env: NodeJS.ProcessEnv
-}): ChildProcess {
-  const stdio: Array<"ignore" | "pipe"> = ["ignore", "pipe", "pipe"]
-  const base: Record<string, unknown> = {
-    cwd: input.cwd,
-    env: input.env,
-    stdio,
-    windowsHide: true,
-  }
-  if (process.platform === "win32") {
-    if (isPowerShell(input.shell)) {
-      return spawn(
-        input.shell,
-        ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", input.command],
-        { ...base, detached: false } as never,
-      )
-    }
-    if (shellName(input.shell) === "cmd") {
-      return spawn(input.command, [], { ...base, shell: input.shell, detached: false } as never)
-    }
-    return spawn(input.shell, ["-c", input.command], { ...base, detached: false } as never)
-  }
-  return spawn(input.command, [], { ...base, shell: input.shell, detached: true } as never)
 }
 
 async function taskkill(pid: number): Promise<void> {

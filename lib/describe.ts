@@ -1,34 +1,7 @@
 import type { RuntimeConfig } from "./config"
-import { EXPLICIT_BACKGROUND_READ_MS, inlineWaitSeconds, MAX_TIMEOUT_MS } from "./config"
+import { MAX_TIMEOUT_MS } from "./config"
 import { formatElapsed } from "./truncate"
-import { shellName } from "./shell"
-import type { JobRecord } from "./jobs"
-
-const OS =
-  process.platform === "darwin"
-    ? "macOS"
-    : process.platform === "win32"
-      ? "Windows"
-      : process.platform === "linux"
-        ? "Linux"
-        : process.platform
-
-export function buildShellDescription(cfg: RuntimeConfig): string {
-  return [
-    "Execute a shell command and return its output.",
-    `Commands run on ${OS} using ${shellName(cfg.shell)}.`,
-    "Quote file paths containing spaces or special characters.",
-    "Prefer dedicated tools over shell commands when possible.",
-    "When output is large, the full result is saved to a file and a truncated preview is returned.",
-    "Rely on automatic truncation unless filtering the output is more useful.",
-    `Commands accept an optional timeout; a command that does not finish within ${inlineWaitSeconds(cfg)} seconds is moved to a background job.`,
-    "Background jobs have no timeout. Read them with job_read and stop them with job_kill; do not poll with sleep or detach with &, nohup, tmux, or screen.",
-  ].join(" ")
-}
-
-export function timeoutParameter(cfg: RuntimeConfig): string {
-  return `Timeout in milliseconds. Set to 0 to start in the background and wait once for its first output (up to ${EXPLICIT_BACKGROUND_READ_MS} ms). Defaults to ${cfg.inline_wait_ms} ms for foreground commands. Values above ${MAX_TIMEOUT_MS} ms (15 minutes) are clamped.`
-}
+import type { JobRecord, KillOutcome } from "./jobs"
 
 export function jobReadTimeoutParameter(cfg: RuntimeConfig): string {
   const maxWaitMs = Math.min(cfg.job_read_max_wait_ms, MAX_TIMEOUT_MS)
@@ -36,20 +9,20 @@ export function jobReadTimeoutParameter(cfg: RuntimeConfig): string {
 }
 
 export function jobReadWaitForExitParameter(): string {
-  return "Wait until the job exits or timeout elapses, instead of returning on new output. Defaults to false."
+  return "Wait until the shell command exits or timeout elapses, instead of returning on new output. Defaults to false."
 }
 
 export function jobListDescription(): string {
-  return `List background jobs in this session with their id, command, status, elapsed time, and exit code. Jobs live only for the current opencode instance.`
+  return "List shell commands tracked in this session with their shellID, command, status, elapsed time, and exit code."
 }
 
 export function jobReadDescription(cfg: RuntimeConfig): string {
   const example = Math.min(cfg.example_wait_ms, cfg.job_read_max_wait_ms)
-  return `Read output from a background job. Reads are incremental and include next_offset. When the job has exited, the result reports its status and any unread output; call job_read again if unread output remains. By default, returns as soon as unread output exists; otherwise blocks up to ${example} ms.`
+  return `Read incremental output from a background shell command by its shellID. Tracks a per-session read cursor and returns next_offset. By default, returns as soon as unread output exists; otherwise blocks up to ${example} ms.`
 }
 
 export function jobKillDescription(): string {
-  return `Stop a background job and its child processes, then return its final status and any unread output. Killing an exited job is a no-op.`
+  return "Stop a running background shell command and its child processes by shellID. Pure kill: does not read or return output (OpenCode will deliver a native exit notification when the process exits)."
 }
 
 function displayCommand(command: string, max = 60): string {
@@ -58,43 +31,30 @@ function displayCommand(command: string, max = 60): string {
   return `${single.slice(0, max - 3)}...`
 }
 
-export function backgroundReceipt(input: {
-  record: JobRecord
-  body: string
-}): string {
-  const body = input.body.replace(/\s+$/, "") || "(no output)"
-  return `<shell_metadata>
-Command moved to the background (job #${input.record.id}).
-</shell_metadata>
-
-${body}`
-}
-
-export function listReceipt(input: { entries: JobRecord[]; running: number; max: number }): string {
-  if (input.entries.length === 0) return "No background jobs in this session."
-  const lines = [`Background jobs in this session (${input.running}/${input.max}):`]
+export function listReceipt(input: { entries: JobRecord[]; running: number }): string {
+  if (input.entries.length === 0) return "No shell jobs tracked in this session."
+  const lines = [`Shell jobs in this session (${input.running} running, ${input.entries.length} total):`]
   for (const record of input.entries) {
     const elapsed = formatElapsed(Date.now() - record.startedAt)
     const command = displayCommand(record.command)
     if (record.status === "running") {
-      lines.push(`  #${record.id}  running  ${elapsed}   ${command}`)
+      const pidText = record.pid ? `  pid:${record.pid}` : ""
+      lines.push(`  ${record.id}  running  ${elapsed}${pidText}  ${command}`)
       continue
     }
     const code = record.exitCode === null ? "?" : String(record.exitCode)
-    lines.push(`  #${record.id}  ${record.status}  ${elapsed}   ${command}   (code ${code})`)
+    lines.push(`  ${record.id}  ${record.status}  ${elapsed}  ${command}  (code ${code})`)
   }
   return lines.join("\n")
 }
 
 export function runningReceipt(input: {
-  cfg: RuntimeConfig
   record: JobRecord
   nextOffset: number
   chunk: string
   elapsedMs: number
-  silentForMs: number
 }): string {
-  const head = `job #${input.record.id} running (${formatElapsed(input.elapsedMs)})`
+  const head = `shell ${input.record.id} running (${formatElapsed(input.elapsedMs)})`
   const next = `next_offset: ${input.nextOffset}`
   const chunk = input.chunk.replace(/\s+$/, "") || "(no output)"
   return `${head}\n${next}\n\n${chunk}`
@@ -102,7 +62,7 @@ export function runningReceipt(input: {
 
 export function stalledReceipt(input: { record: JobRecord; silentForMs: number }): string {
   const silent = Math.floor(input.silentForMs / 1000)
-  return `job #${input.record.id} stalled - no output for ${silent}s. job_kill it or wait longer.`
+  return `shell ${input.record.id} stalled - no output for ${silent}s. Call job_kill to stop it or wait longer.`
 }
 
 function pendingNotice(pendingBytes?: number): string | undefined {
@@ -111,53 +71,37 @@ function pendingNotice(pendingBytes?: number): string | undefined {
   return `${pending} bytes unread - call job_read again.`
 }
 
-function appendOutput(lines: string[], body: string): void {
-  const text = body.replace(/\s+$/, "")
-  if (text === "") return
-  lines.push("", text)
-}
-
 export function exitReceipt(input: {
   record: JobRecord
   body: string
   pendingBytes?: number
   killed: boolean
-  groupSurvivors: boolean | null
 }): string {
   const elapsed = formatElapsed((input.record.completedAt ?? Date.now()) - input.record.startedAt)
   const code = input.record.exitCode === null ? (input.killed ? "-" : "?") : String(input.record.exitCode)
-  const reason =
-    input.record.killReason === "log_limit" ? " (log limit)" : input.record.killReason === "ttl" ? " (ttl)" : ""
-  const lines = input.killed
-    ? [`job #${input.record.id} killed after ${elapsed}${reason}`]
-    : [`job #${input.record.id} exited with code ${code} after ${elapsed}`]
-  if (input.groupSurvivors === true) {
-    lines.push(
-      "Note: the tracked process exited but its process group still has running members; they are not tracked, kill them manually if needed.",
-    )
-  }
+  const head = input.killed
+    ? `shell ${input.record.id} killed after ${elapsed}`
+    : `shell ${input.record.id} exited with code ${code} after ${elapsed}`
+  const lines = [head]
   const notice = pendingNotice(input.pendingBytes)
   if (notice) lines.push(notice)
-  appendOutput(lines, input.body)
+  const text = input.body.replace(/\s+$/, "")
+  if (text !== "") lines.push("", text)
   return lines.join("\n")
 }
 
-export function killReceipt(input: {
-  record: JobRecord
-  body: string
-  pendingBytes?: number
-  groupSurvivors: boolean | null
-}): string {
+export function killReceipt(outcome: KillOutcome): string {
+  const { record, priorStatus, killed, reason } = outcome
+  if (!killed) {
+    if (reason === "no_pid") {
+      return `shell ${record.id} is running, but its PID is unavailable to the plugin. Use OpenCode's native UI Stop button to stop it.`
+    }
+    const code = record.exitCode === null ? "?" : String(record.exitCode)
+    return `shell ${record.id} already ${priorStatus} (code ${code}).`
+  }
   const target =
     process.platform === "win32"
-      ? `process tree of pid ${input.record.pid}, best-effort`
-      : `process group ${input.record.pgid ?? input.record.pid}`
-  const lines = [`job #${input.record.id} killed (${target}).`]
-  if (input.groupSurvivors === true) {
-    lines.push("Note: some process group members are still alive; the kill did not reach them.")
-  }
-  const notice = pendingNotice(input.pendingBytes)
-  if (notice) lines.push(notice)
-  appendOutput(lines, input.body)
-  return lines.join("\n")
+      ? `process tree of pid ${record.pid}, best-effort`
+      : `process group/pid ${record.pid}`
+  return `Kill signal sent to shell ${record.id} (${target}). OpenCode will deliver an exit notification once it terminates.`
 }

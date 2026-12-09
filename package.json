@@ -1,15 +1,14 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "opencode-background-jobs",
-  "version": "1.3.0",
-  "description": "Background shell jobs for OpenCode: long-running commands survive the tool call and are managed with job_list / job_read / job_kill.",
+  "version": "2.0.0",
+  "description": "Companion job_list / job_read / job_kill tools for OpenCode's native background shell.",
   "type": "module",
   "exports": {
     ".": "./index.ts"
   },
   "files": [
     "index.ts",
-    "tui.tsx",
     "lib",
     "README.md",
     "README.zh-CN.md"
