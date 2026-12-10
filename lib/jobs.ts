@@ -34,6 +34,8 @@ export type JobRecord = {
   signal: string | null
   completedAt: number | null
   origin: JobOrigin
+  daemon: boolean
+  notificationTimeoutMs: number
   bytes: number
   newlines: number
   spilled: boolean
@@ -61,7 +63,12 @@ type Live = {
   errDecoder: StringDecoder
   last: string
   handlers: { out: (chunk: Buffer) => void; err: (chunk: Buffer) => void }
+  notifyTimer: ReturnType<typeof setTimeout> | null
+  stallTimer: ReturnType<typeof setTimeout> | null
+  stallNotified: boolean
 }
+
+export type WatchdogReason = "timeout" | "stalled"
 
 export type RegistryOptions = {
   maxJobs: number
@@ -71,6 +78,7 @@ export type RegistryOptions = {
   spillBytes: number
   spillLines: number
   onComplete?: (record: JobRecord) => void | Promise<void>
+  onWatchdog?: (record: JobRecord, reason: WatchdogReason) => void | Promise<void>
 }
 
 export type StartInput = {
@@ -81,6 +89,8 @@ export type StartInput = {
   sessionID: string
   waitMs: number
   origin: JobOrigin
+  daemon?: boolean
+  notificationTimeoutMs?: number
   abort?: AbortSignal
   onPreview?: (last: string) => void
 }
@@ -153,13 +163,19 @@ export class JobRegistry {
   private activeWaiters = new Map<string, number>()
   private nextId = 1
   private onComplete?: (record: JobRecord) => void | Promise<void>
+  private onWatchdog?: (record: JobRecord, reason: WatchdogReason) => void | Promise<void>
 
   constructor(private opts: RegistryOptions) {
     this.onComplete = opts.onComplete
+    this.onWatchdog = opts.onWatchdog
   }
 
   setOnComplete(handler: (record: JobRecord) => void | Promise<void>): void {
     this.onComplete = handler
+  }
+
+  setOnWatchdog(handler: (record: JobRecord, reason: WatchdogReason) => void | Promise<void>): void {
+    this.onWatchdog = handler
   }
 
   runningCount(sessionID?: string): number {
@@ -222,6 +238,8 @@ export class JobRegistry {
       signal: null,
       completedAt: null,
       origin: input.origin,
+      daemon: Boolean(input.daemon),
+      notificationTimeoutMs: input.daemon ? 0 : Math.max(0, input.notificationTimeoutMs ?? 0),
       bytes: 0,
       newlines: 0,
       spilled: false,
@@ -270,6 +288,9 @@ export class JobRegistry {
       errDecoder: new StringDecoder("utf8"),
       last: "",
       handlers: { out: () => {}, err: () => {} },
+      notifyTimer: null,
+      stallTimer: null,
+      stallNotified: false,
     }
     live.handlers.out = (chunk) => this.onChunk(live, "out", chunk, input.onPreview)
     live.handlers.err = (chunk) => this.onChunk(live, "err", chunk, input.onPreview)
@@ -377,6 +398,10 @@ export class JobRegistry {
     const record = live.record
     record.bytes += chunk.length
     record.lastOutputAt = Date.now()
+    if (live.promoted && !record.daemon) {
+      live.stallNotified = false
+      this.armStallTimer(live)
+    }
     const text = (stream === "out" ? live.outDecoder : live.errDecoder).write(chunk)
     if (text) live.last = preview(live.last + text)
     if (live.previewActive) onPreview?.(live.last)
@@ -492,7 +517,54 @@ export class JobRegistry {
     return { ...formatted, hadUnread: true }
   }
 
+  private clearWatchdogs(live: Live): void {
+    if (live.notifyTimer !== null) {
+      clearTimeout(live.notifyTimer)
+      live.notifyTimer = null
+    }
+    if (live.stallTimer !== null) {
+      clearTimeout(live.stallTimer)
+      live.stallTimer = null
+    }
+  }
+
+  private armStallTimer(live: Live): void {
+    if (live.stallTimer !== null) {
+      clearTimeout(live.stallTimer)
+      live.stallTimer = null
+    }
+    const record = live.record
+    if (record.daemon || live.exited || record.status !== "running") return
+    if (!this.onWatchdog || this.opts.stallAfterMs <= 0) return
+    live.stallTimer = setTimeout(() => {
+      live.stallTimer = null
+      if (live.exited || record.status !== "running" || record.daemon || live.stallNotified) return
+      if ((this.activeWaiters.get(record.id) ?? 0) > 0) return
+      live.stallNotified = true
+      void Promise.resolve(this.onWatchdog?.(record, "stalled")).catch(() => {})
+    }, this.opts.stallAfterMs)
+    live.stallTimer.unref?.()
+  }
+
+  private armNotifyTimer(live: Live): void {
+    if (live.notifyTimer !== null) {
+      clearTimeout(live.notifyTimer)
+      live.notifyTimer = null
+    }
+    const record = live.record
+    if (record.daemon || live.exited || record.status !== "running") return
+    if (!this.onWatchdog || record.notificationTimeoutMs <= 0) return
+    live.notifyTimer = setTimeout(() => {
+      live.notifyTimer = null
+      if (live.exited || record.status !== "running" || record.daemon) return
+      if ((this.activeWaiters.get(record.id) ?? 0) > 0) return
+      void Promise.resolve(this.onWatchdog?.(record, "timeout")).catch(() => {})
+    }, record.notificationTimeoutMs)
+    live.notifyTimer.unref?.()
+  }
+
   private cleanupLive(live: Live): void {
+    this.clearWatchdogs(live)
     const child = live.child
     try {
       child.stdout?.off("data", live.handlers.out)
@@ -522,6 +594,10 @@ export class JobRegistry {
     this.pending.delete(live)
     this.live.set(record.id, live)
     this.records.set(record.id, record)
+    if (!record.daemon) {
+      this.armNotifyTimer(live)
+      this.armStallTimer(live)
+    }
     live.settle.then(() => {
       void this.finalize(live)
     })
@@ -539,7 +615,7 @@ export class JobRegistry {
     record.updatedAt = Date.now()
     this.live.delete(record.id)
 
-    if (!record.notified && (this.activeWaiters.get(record.id) ?? 0) === 0 && this.onComplete) {
+    if (!record.daemon && !record.notified && (this.activeWaiters.get(record.id) ?? 0) === 0 && this.onComplete) {
       record.notified = true
       try {
         await this.onComplete(record)
@@ -633,6 +709,10 @@ export class JobRegistry {
         else resolve()
       })
     })
+    if (!record.daemon && live.promoted && !live.exited) {
+      live.stallNotified = false
+      this.armStallTimer(live)
+    }
     return { bytesWritten: Buffer.byteLength(input, "utf8") }
   }
 

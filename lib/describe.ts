@@ -37,69 +37,59 @@ export function exitNotice(exitCode: number | null, signal: string | null): stri
 
 export function buildShellDescription(cfg: RuntimeConfig, notifyEnabled: boolean): string {
   return [
-    "Execute a shell command and return its output.",
-    `Commands run on ${OS} using ${shellName(cfg.shell)}.`,
-    "Each call runs in a fresh shell session; working directory changes and environment variables do not persist across calls.",
-    "Quote file paths containing spaces or special characters.",
-    "Prefer dedicated tools over shell commands when possible.",
-    "When output is large, the full result is saved to a file and a truncated preview is returned.",
-    "Rely on automatic truncation unless filtering the output is more useful.",
+    `Execute a shell command on ${OS} (${shellName(cfg.shell)}).`,
+    "Each call runs in a fresh session (cwd and env do not persist). Quote paths with spaces or special characters. Prefer dedicated tools when possible.",
+    "Large output is automatically truncated and saved to a file.",
     notifyEnabled
-      ? "Commands still running after their timeout move to the background instead of being stopped, and you will be notified automatically when they complete."
-      : "Commands still running after their timeout move to the background instead of being stopped.",
-    "Use background: true for long-running commands (dev servers, watchers, long builds) instead of detaching with &, nohup, tmux, or screen.",
-    notifyEnabled
-      ? "Manage background jobs with manage_job. DO NOT poll for completion."
-      : "Manage background jobs with manage_job.",
+      ? "Commands exceeding their timeout move to the background and notify automatically on exit, stall, or watchdog timeout (do not poll)."
+      : "Commands exceeding their timeout move to the background instead of being stopped.",
+    "Use background: true instead of &, nohup, tmux, or screen; manage jobs with manage_job.",
   ].join(" ")
 }
 
 export function shellTimeoutParameter(cfg: RuntimeConfig): string {
-  return `Optional wait time in milliseconds before moving a still-running command to the background (default ${cfg.inline_wait_ms}, or ${cfg.background_wait_ms} when background is true; max ${MAX_TIMEOUT_MS}). Set to 0 to move to the background immediately. Background jobs are not stopped by this timeout.`
+  return `Wait time in ms before moving a running command to the background (default ${cfg.inline_wait_ms}, or ${cfg.background_wait_ms} with background: true; max ${MAX_TIMEOUT_MS}; 0 moves immediately).`
 }
 
-export function shellBackgroundParameter(cfg: RuntimeConfig, notifyEnabled: boolean): string {
-  return [
-    `Start a long-running command in the background (useful for dev servers, watchers, and long builds), waiting up to ${cfg.background_wait_ms} ms by default to capture startup output or immediate failures before returning.`,
-    "You do not need to use '&' at the end of the command when using this parameter.",
-    ...(notifyEnabled ? ["You will be notified when it completes. DO NOT poll for completion."] : []),
-  ].join(" ")
+export function shellNotificationTimeoutParameter(cfg: RuntimeConfig): string {
+  return `Watchdog timeout in ms after moving to the background (default ${cfg.notification_timeout_ms}, max ${MAX_TIMEOUT_MS}); notifies if still running. Set to 0 for daemons (e.g. dev servers, watchers) to disable all notifications.`
+}
+
+export function shellBackgroundParameter(cfg: RuntimeConfig, _notifyEnabled: boolean): string {
+  return `Run a long-running command in the background (waits up to ${cfg.background_wait_ms} ms by default to capture startup output or immediate errors).`
 }
 
 export function manageJobDescription(notifyEnabled: boolean): string {
-  return [
-    "Manage background shell jobs in this session: list running and recent jobs, read job output, send input to a running job's stdin pipe, or stop a job and its child processes.",
-    notifyEnabled
-      ? "Completed background jobs notify you automatically; use read only when you need live output now, want to wait for a job to finish, or are interacting via send_input. DO NOT repeatedly poll while waiting for completion."
-      : "Use read to wait for a job to finish or check its latest output, send_input to write to stdin, and kill to stop it.",
-  ].join(" ")
+  return notifyEnabled
+    ? "Manage background shell jobs in this session. Jobs notify automatically on exit, stall, or timeout; use read only for live output or explicit waits, and do not poll."
+    : "Manage background shell jobs in this session: list jobs, read output, send stdin input, or kill."
 }
 
 export function manageJobActionParameter(): string {
   return [
-    "Action to perform.",
-    '"list": list background jobs in this session with their ID, status, elapsed time, exit code, and command.',
-    '"read": wait up to timeout for the job to exit (or return immediately if already finished or timeout is 0) and return its status and unread output.',
-    '"send_input": write text to a running job\'s stdin pipe, then wait up to timeout and return its status and output.',
-    '"kill": stop a running job and its child processes, returning its final status and any unread output.',
+    "Action to perform:",
+    '"list": list jobs with ID, status, elapsed time, exit code, and command.',
+    '"read": wait up to timeout for exit (or return immediately if finished / timeout is 0) and return unread output.',
+    '"send_input": write to stdin, then wait up to timeout and return status and output.',
+    '"kill": stop the job and its child processes, returning final status and unread output.',
   ].join("\n")
 }
 
 export function manageJobIdParameter(): string {
-  return "Job ID returned by the shell tool or manage_job list. Required for read, send_input, and kill."
+  return "Job ID (required for read, send_input, and kill)."
 }
 
 export function manageJobOffsetParameter(): string {
-  return 'Byte offset to start reading from (only for action "read"). Omit to read unread output from the previous read position; pass 0 to read from the beginning.'
+  return 'Byte offset for "read". Omit for unread output; pass 0 to read from the start.'
 }
 
 export function manageJobTimeoutParameter(cfg: RuntimeConfig): string {
   const maxWaitMs = Math.min(cfg.job_read_max_wait_ms, MAX_TIMEOUT_MS)
-  return `Optional wait time in milliseconds for action "read" or "send_input" before returning while the job continues in the background (default ${cfg.job_read_default_wait_ms}, max ${maxWaitMs}). Set to 0 to return immediately without waiting.`
+  return `Wait time in ms for "read" or "send_input" before returning (default ${cfg.job_read_default_wait_ms}, max ${maxWaitMs}; 0 returns immediately).`
 }
 
 export function manageJobInputParameter(): string {
-  return 'Text to write to the job\'s stdin pipe (required for action "send_input"). Include a trailing newline (\\n) when submitting a line.'
+  return 'Text to write to stdin (required for "send_input"). Include \\n to submit a line.'
 }
 
 function displayCommand(command: string, max = 60): string {
@@ -176,7 +166,11 @@ export function backgroundReceipt(input: {
   if (skip || trimmed) {
     sections.push([skip, trimmed].filter(Boolean).join("\n"))
   }
-  if (input.notifyEnabled) {
+  if (input.record.daemon) {
+    sections.push(
+      'Running as daemon (notifications disabled). Use manage_job with action "read" to check output, "send_input" to write to stdin, or "kill" to stop it.',
+    )
+  } else if (input.notifyEnabled) {
     sections.push(BACKGROUND_INSTRUCTION)
   } else {
     sections.push(
@@ -184,10 +178,6 @@ export function backgroundReceipt(input: {
     )
   }
   return sections.join("\n\n")
-}
-
-function escapeAttr(value: string): string {
-  return value.replace(/[\r\n]+/g, " ").replace(/"/g, "&quot;")
 }
 
 export function backgroundNotification(input: {
@@ -211,7 +201,7 @@ export function backgroundNotification(input: {
   }
   const notice = exitNotice(input.record.exitCode, input.record.signal)
   if (notice) parts.push(notice)
-  const attrs = `kind="shell" id="${input.record.id}" state="${state}" command="${escapeAttr(input.record.command)}"`
+  const attrs = `kind="shell" id="${input.record.id}" state="${state}"`
   return {
     text: `<background-result ${attrs}>\n${parts.join("\n\n")}\n</background-result>`,
     description: input.record.command,
@@ -227,6 +217,49 @@ export function backgroundNotification(input: {
   }
 }
 
+export function backgroundWatchdogNotification(input: {
+  record: JobRecord
+  reason: "timeout" | "stalled"
+  body: string
+  hadUnread: boolean
+  truncated: boolean
+  filePath?: string
+}): { text: string; description: string; metadata: Record<string, unknown> } {
+  const now = Date.now()
+  const elapsed = formatElapsed(now - input.record.startedAt)
+  const silentSec = Math.max(0, Math.floor((now - input.record.lastOutputAt) / 1000))
+  const pidPart = input.record.pid > 0 ? `, PID ${input.record.pid}` : ""
+  const state = input.reason === "stalled" ? "stalled" : "running"
+  const headline =
+    input.reason === "stalled"
+      ? `Job ${input.record.id} is still running (${elapsed}${pidPart}) — no output for ${silentSec}s (may be waiting for input or stalled).`
+      : `Job ${input.record.id} is still running after ${elapsed}${pidPart} (notification timeout reached).`
+  const parts: string[] = [headline]
+  const cleaned = input.body.replace(/\s+$/, "")
+  if (cleaned) {
+    parts.push(cleaned)
+  } else if (!input.hadUnread) {
+    parts.push("(no new output)")
+  }
+  parts.push(
+    'Use manage_job with action "read" to inspect more output, "send_input" to write to stdin, or "kill" to stop it.',
+  )
+  const attrs = `kind="shell" id="${input.record.id}" state="${state}" reason="${input.reason}"`
+  return {
+    text: `<background-result ${attrs}>\n${parts.join("\n\n")}\n</background-result>`,
+    description: input.record.command,
+    metadata: {
+      source: "shell",
+      jobId: input.record.id,
+      state,
+      reason: input.reason,
+      truncated: input.truncated,
+      silentForMs: Math.max(0, now - input.record.lastOutputAt),
+      ...(input.filePath ? { fullOutputPath: input.filePath } : {}),
+    },
+  }
+}
+
 export function listReceipt(input: { entries: JobRecord[]; running: number; max: number }): string {
   if (input.entries.length === 0) return "No background jobs in this session."
   const lines = [`Background jobs in this session (${input.running}/${input.max} running):`]
@@ -236,7 +269,8 @@ export function listReceipt(input: { entries: JobRecord[]; running: number; max:
     const command = displayCommand(record.command)
     if (record.status === "running") {
       const pidText = record.pid > 0 ? `  pid:${record.pid}` : ""
-      lines.push(`  ${record.id}  running  ${elapsed}${pidText}  ${command}`)
+      const mode = record.daemon ? "running (daemon)" : "running"
+      lines.push(`  ${record.id}  ${mode}  ${elapsed}${pidText}  ${command}`)
       continue
     }
     const detail =

@@ -86,6 +86,17 @@ function optionalTimeout(args: Record<string, unknown>, toolName: string): numbe
   return Math.floor(value)
 }
 
+function optionalNotificationTimeout(args: Record<string, unknown>): number | undefined {
+  if (args?.notification_timeout === undefined || args?.notification_timeout === null) return undefined
+  const value = Number(args.notification_timeout)
+  if (!Number.isFinite(value) || value < -1) {
+    throw new Error(
+      "The shell tool was called with invalid arguments: `notification_timeout` must be -1, 0, or a positive number.",
+    )
+  }
+  return Math.floor(value)
+}
+
 function optionalBoolean(args: Record<string, unknown>, key: string, toolName: string): boolean {
   const value = args?.[key]
   if (value === undefined || value === null) return false
@@ -153,6 +164,24 @@ export function createBundle(input: {
       const payload = describe.backgroundNotification({
         record,
         body: consumed.text,
+        hadUnread: consumed.hadUnread,
+        truncated: consumed.truncated,
+        filePath: consumed.filePath,
+      })
+      await sendSynthetic({
+        sessionID: record.sessionID,
+        text: payload.text,
+        description: payload.description,
+        metadata: payload.metadata,
+      })
+    })
+    registry.setOnWatchdog(async (record: JobRecord, reason) => {
+      const consumed = registry.consumeForNotification(record, config.limits)
+      const body = consumed.text || registry.jobTail(record, 20, 4096)
+      const payload = describe.backgroundWatchdogNotification({
+        record,
+        reason,
+        body,
         hadUnread: consumed.hadUnread,
         truncated: consumed.truncated,
         filePath: consumed.filePath,
@@ -330,6 +359,12 @@ export function createBundle(input: {
           type: "boolean",
           description: describe.shellBackgroundParameter(config, notifyEnabled),
         },
+        notification_timeout: {
+          type: "integer",
+          minimum: -1,
+          maximum: MAX_TIMEOUT_MS,
+          description: describe.shellNotificationTimeoutParameter(config),
+        },
       },
       required: ["command"],
     },
@@ -338,6 +373,11 @@ export function createBundle(input: {
       const workdir = optionalWorkdir(args)
       const background = optionalBoolean(args, "background", "shell")
       const timeout = optionalTimeout(args, "shell")
+      const requestedNotify = optionalNotificationTimeout(args)
+      const daemon = requestedNotify !== undefined && requestedNotify <= 0
+      const notificationTimeoutMs = daemon
+        ? 0
+        : Math.min(requestedNotify ?? config.notification_timeout_ms, MAX_TIMEOUT_MS)
       const defaultWaitMs = background ? config.background_wait_ms : config.inline_wait_ms
       const requested = timeout === undefined ? defaultWaitMs : timeout
       const waitMs = Math.min(requested, MAX_TIMEOUT_MS)
@@ -378,6 +418,8 @@ export function createBundle(input: {
         sessionID: ctx.sessionID,
         waitMs,
         origin: background ? "explicit" : "auto",
+        daemon,
+        notificationTimeoutMs,
         abort: ctx.signal,
         onPreview: (last) => {
           void Promise.resolve(ctx.progress?.({ output: last })).catch(() => {})

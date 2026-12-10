@@ -3,6 +3,7 @@ export type PluginOptions = Record<string, unknown> | undefined
 export type ResolvedOptions = {
   inline_wait_ms: number
   background_wait_ms: number
+  notification_timeout_ms: number
   max_jobs: number
   log_retain: number
   stall_after_ms: number
@@ -26,6 +27,7 @@ export const MAX_TIMEOUT_MS = 15 * 60_000
 export const DEFAULTS: ResolvedOptions = {
   inline_wait_ms: 30_000,
   background_wait_ms: 5_000,
+  notification_timeout_ms: 120_000,
   max_jobs: 8,
   log_retain: 20,
   stall_after_ms: 30_000,
@@ -40,6 +42,7 @@ export const DEFAULT_LIMITS = { maxLines: 2000, maxBytes: 50 * 1024 }
 const ENV = {
   inline_wait_ms: "OPENCODE_BASH_BG_INLINE_WAIT_MS",
   background_wait_ms: "OPENCODE_BASH_BG_BACKGROUND_WAIT_MS",
+  notification_timeout_ms: "OPENCODE_BASH_BG_NOTIFICATION_TIMEOUT_MS",
   max_jobs: "OPENCODE_BASH_BG_MAX_JOBS",
   log_retain: "OPENCODE_BASH_BG_LOG_RETAIN",
   stall_after_ms: "OPENCODE_BASH_BG_STALL_AFTER_MS",
@@ -85,6 +88,10 @@ export function resolveOptions(
     ),
     background_wait_ms: Math.min(
       pickNumber("background_wait_ms", options, env, 0) ?? DEFAULTS.background_wait_ms,
+      MAX_TIMEOUT_MS,
+    ),
+    notification_timeout_ms: Math.min(
+      pickNumber("notification_timeout_ms", options, env, 0) ?? DEFAULTS.notification_timeout_ms,
       MAX_TIMEOUT_MS,
     ),
     max_jobs: pickNumber("max_jobs", options, env, 1) ?? DEFAULTS.max_jobs,
